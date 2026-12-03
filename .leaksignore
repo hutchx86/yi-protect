@@ -1,0 +1,2 @@
+# Upstream yi-hack compiled-in path, repathed by build_sd.sh; not a local home path.
+allow:/home/yi-hack/model_suffix

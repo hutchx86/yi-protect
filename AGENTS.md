@@ -16,10 +16,12 @@ shows it. Record the deployed binary hashes and the evidence in the project stat
 
 - `flv_bridge/`: fshare ring parser, FLV muxer and the four output channels.
 - `goclient/`: the Protect-side client (discovery, manage API, WSS, stream routing).
-- `sd_root/`: the SD-card layout installed on the camera.
+- `sd_root/`: the tracked SD-card source layout; the build stages it into the
+  outer `../build/sd_root/`.
 - `script/`: init, watchdog, mediad and per-model bring-up scripts.
 - `docs/`: protocol and implementation notes.
-- `build/`: generated; do not edit.
+- `../build/`: generated outside the repo; do not edit. Release artifacts and
+  `SHA256SUMS` go to the outer project folder.
 
 ## Code
 

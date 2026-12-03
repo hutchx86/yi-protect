@@ -7,7 +7,11 @@
 
 set -e
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-SD="$ROOT/sd_root"
+# All generated output lives outside the repo so <name>-git stays source-only.
+BUILD="${BUILD_DIR:-$ROOT/../build}"
+SD="${SD_DIR:-$BUILD/sd_root}"
+case "$BUILD" in "$ROOT"/*) echo "ERROR: BUILD_DIR must be outside the repository (got $BUILD)" >&2; exit 1;; esac
+case "$SD" in "$ROOT"/*) echo "ERROR: SD_DIR must be outside the repository (got $SD)" >&2; exit 1;; esac
 YIP="$SD/yi-protect"
 BIN="$YIP/bin"
 LIB="$YIP/lib"
@@ -33,7 +37,6 @@ if [ -z "${TOOLCHAIN_DIR:-}" ]; then
 fi
 TCDIR="$TOOLCHAIN_DIR/gcc/linux-x86/arm/toolchain-sunxi-musl"
 TCBIN="$TCDIR/toolchain/bin"
-BUILD="$ROOT/build"
 YHB="$BUILD/yi-hack"
 
 # Optional clean-room mediad (sister project yi-mediad). When this dist exists it
@@ -42,6 +45,11 @@ YHB="$BUILD/yi-hack"
 # fully functional, just no H.265/advanced picture controls).
 MEDIAD_DIST="${MEDIAD_DIST:-$ROOT/../sisters/yi-mediad/yi-mediad-git/dist}"
 
+# Stage the tracked sd_root/ source into the outer build tree, then assemble there.
+# The repo copy stays source-only; generated bin/lib/etc never land in it.
+rm -rf "$SD"
+mkdir -p "$SD"
+cp -a "$ROOT/sd_root/." "$SD/"
 mkdir -p "$BIN" "$LIB" "$ETC" "$YIP/script" "$BUILD"
 
 export PATH="$TCBIN:$HOME/.local/bin:$PATH"
@@ -206,8 +214,9 @@ echo "== 4/6 our components (yi_protect_avclient_go, cpld_ctl, talkback_rx, yi_p
 
 # Static HTTPS downloader (downloader.c + mbedTLS): the camera has no https
 # client/CA store, so init.sh uses it with -k to fetch the md5-checked H.264 libs.
-TCBIN="$TCBIN" sh "$ROOT/downloader/build.sh"
-cp "$ROOT/downloader/downloader" "$BIN/downloader"
+TCBIN="$TCBIN" BUILD_DIR="$BUILD" DOWNLOADER_OUT="$BUILD/downloader/downloader" \
+    sh "$ROOT/downloader/build.sh"
+cp "$BUILD/downloader/downloader" "$BIN/downloader"
 
 # mixer_set: maps the controller's mic volume onto the codec capture element
 # (analog of a real camera's UBNT_CVOLUME write); links the step-2 alsa-lib.
@@ -219,12 +228,14 @@ ALSASRC=$(printf '%s\n' "$YHB"/src/alsa-lib/alsa-lib-* | sed -n '1p')
 FAAD2="$BUILD/faad2-$FAAD2_VER"
 
 # Our FlvPush/FshareReader bridge; FAAD2/OPUS feed its AAC->Opus transcode.
+FLV_OBJ="$BUILD/obj/flv_bridge"
+FLV_OUT="$FLV_OBJ/yi_protect_flv_bridge"
 ( cd "$ROOT/flv_bridge"
-  make -s clean
+  make -s clean OBJDIR="$FLV_OBJ" OUT="$FLV_OUT"
   make -s CXX="$CXX" CXXFLAGS="-O2 -Wall -std=gnu++14" \
-      FAAD2="$FAAD2" OPUS="$OPUS_DIR" yi_protect_flv_bridge
-  "$STRIP" yi_protect_flv_bridge
-  cp yi_protect_flv_bridge "$BIN/yi_protect_flv_bridge" )
+      FAAD2="$FAAD2" OPUS="$OPUS_DIR" OBJDIR="$FLV_OBJ" OUT="$FLV_OUT" all
+  "$STRIP" "$FLV_OUT"
+  cp "$FLV_OUT" "$BIN/yi_protect_flv_bridge" )
 
 ( cd "$ROOT/talkback/rx"
   "$CC" -O2 -o "$BIN/talkback_rx" talkback_rx.c \
@@ -234,13 +245,15 @@ FAAD2="$BUILD/faad2-$FAAD2_VER"
 
 # yi_protect_snapshot: Protect GetRequest JPEG from the ring's keyframe (our own
 # replacement for yi-hack's imggrabber); reuses the bridge's ring reader.
+SNAP_OBJ="$BUILD/obj/snapshot"
+SNAP_OUT="$SNAP_OBJ/yi_protect_snapshot"
 ( cd "$ROOT/snapshot"
-  make -s clean
+  make -s clean OBJDIR="$SNAP_OBJ" OUT="$SNAP_OUT"
   make -s CXX="$CXX" CXXFLAGS="-O2 -Wall -std=gnu++14" \
       FLV="$ROOT/flv_bridge" FFMPEG_DIR="$FFMPEG_DIR" JPEG_DIR="$JPEG_DIR" \
-      yi_protect_snapshot
-  "$STRIP" yi_protect_snapshot
-  cp yi_protect_snapshot "$BIN/yi_protect_snapshot" )
+      BUILD_DIR="$BUILD" OBJDIR="$SNAP_OBJ" OUT="$SNAP_OUT" all
+  "$STRIP" "$SNAP_OUT"
+  cp "$SNAP_OUT" "$BIN/yi_protect_snapshot" )
 
 # 5. Collect yi-hack-built artifacts into the SD layout (from _install/).
 echo "== 5/6 installing built artifacts =="
@@ -432,7 +445,9 @@ REV=$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo dev)
 # NAME lets the release pipeline label the package with the release tag instead
 # of the git revision (release.sh exports NAME).
 NAME="${NAME:-$REV}"
-PKG="$ROOT/yi-protect-$NAME.tar.gz"
+ARTIFACT_DIR="${ARTIFACT_DIR:-$ROOT/..}"
+mkdir -p "$ARTIFACT_DIR"
+PKG="$ARTIFACT_DIR/yi-protect-$NAME.tar.gz"
 rm -f "$PKG"
 ( cd "$SD" && tar czf "$PKG" . )
 echo "   $PKG ($(du -h "$PKG" | cut -f1))"

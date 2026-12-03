@@ -6,31 +6,37 @@
 CXX ?= g++
 CXXFLAGS ?= -O2 -Wall -std=gnu++14
 FLV ?= ../flv_bridge
-FFMPEG_DIR ?= ../build/snapshot-deps/ffmpeg-8.1.1
-JPEG_DIR ?= ../build/snapshot-deps/libjpeg
+BUILD_DIR ?= ../../build
+FFMPEG_DIR ?= $(BUILD_DIR)/snapshot-deps/ffmpeg-8.1.1
+JPEG_DIR ?= $(BUILD_DIR)/snapshot-deps/libjpeg
+OBJDIR ?= .
+OUT ?= $(OBJDIR)/yi_protect_snapshot
 
 CPPFLAGS += -I$(FLV) -I$(FFMPEG_DIR) -I$(JPEG_DIR)/include
 LDLIBS = $(JPEG_DIR)/lib/libjpeg.a \
          $(FFMPEG_DIR)/libavcodec/libavcodec.a $(FFMPEG_DIR)/libavutil/libavutil.a \
          -lpthread -lm
 
-OBJS = yi_protect_snapshot.o reader.o models.o
+OBJS = $(addprefix $(OBJDIR)/,yi_protect_snapshot.o reader.o models.o)
 
 .PHONY: all clean
 
-all: yi_protect_snapshot
+all: $(OUT)
 
-yi_protect_snapshot: $(OBJS)
+$(OUT): $(OBJS)
 	$(CXX) $(CXXFLAGS) -o $@ $(OBJS) $(LDLIBS)
 
-yi_protect_snapshot.o: yi_protect_snapshot.cpp $(FLV)/bridge.h $(FLV)/FshareReader.h
+$(OBJDIR)/yi_protect_snapshot.o: yi_protect_snapshot.cpp $(FLV)/bridge.h $(FLV)/FshareReader.h
+	@mkdir -p $(OBJDIR)
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -c $< -o $@
 
-reader.o: $(FLV)/FshareReader.cpp $(FLV)/FshareReader.h $(FLV)/bridge.h
+$(OBJDIR)/reader.o: $(FLV)/FshareReader.cpp $(FLV)/FshareReader.h $(FLV)/bridge.h
+	@mkdir -p $(OBJDIR)
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -c $< -o $@
 
-models.o: $(FLV)/models.cpp $(FLV)/bridge.h
+$(OBJDIR)/models.o: $(FLV)/models.cpp $(FLV)/bridge.h
+	@mkdir -p $(OBJDIR)
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -c $< -o $@
 
 clean:
-	rm -f $(OBJS) yi_protect_snapshot
+	rm -f $(OBJS) $(OUT)
