@@ -517,6 +517,22 @@ void flvPushDiscontinuity(int channel) {
     pthread_mutex_unlock(&c.flvQueue.mutex);
 }
 
+// A new connection must not inherit audio queued for the previous one. The
+// Opus track is stamped on a fresh 20 ms grid, so up to MAX_OPUS_QUEUE_SIZE
+// (2 s) of stale packets drained at connect land that far ahead of the video
+// clock and stay there; ms logs the resulting >1000 ms A/V skew. Video already
+// flushes via flvPushDiscontinuity(); audio did not, so drop it here too.
+static void clearAudioQueues(int channel) {
+    if (channel < 0 || channel >= FLV_CH_COUNT) return;
+    ChannelState &c = g_ch[channel];
+    pthread_mutex_lock(&c.audioQueue.mutex);
+    std::queue<output_frame>().swap(c.audioQueue.frame_queue);
+    pthread_mutex_unlock(&c.audioQueue.mutex);
+    pthread_mutex_lock(&c.opusQueue.mutex);
+    std::queue<output_frame>().swap(c.opusQueue.frame_queue);
+    pthread_mutex_unlock(&c.opusQueue.mutex);
+}
+
 // AAC fan-out, same per-active-channel pattern as flvPushEnqueue.
 // Frame format: 7-byte ADTS header + raw AAC payload (see audio comment block).
 void flvPushEnqueueAudio(int channel, const output_frame &f) {
@@ -659,12 +675,16 @@ static void *pushThreadMain(void *arg) {
     // arrives in bursts and bursty stamps garble web-live audio.
     long opusPtsIndex = -1;
 
-    // Capture-time stamps (ring PTS = monotonic ms) mapped onto the connection
-    // clock: write-time jitter macroblocks WebRTC live. Never ahead of write time.
+    // Audio capture-time stamps (ring PTS = monotonic ms) mapped onto the
+    // connection clock. Audio and video each get their OWN anchor at their first
+    // sent frame: their ring PTS come from different publish points (AAC at
+    // publish, video at encode submit) and can differ by up to a second on some
+    // models. A shared anchor then made whichever track went second inherit that
+    // epoch error for the whole connection, which ms logs as a >1000 ms A/V skew.
     bool ptsAnchored = false;
     uint32_t ptsBase = 0;
     double ptsBaseElapsed = 0.0;
-    auto captureElapsed = [&](uint32_t pts) -> double {
+    auto audioElapsed = [&](uint32_t pts) -> double {
         double nowE = nowSeconds() - connectionStart;
         double e = ptsBaseElapsed + (double)(int32_t)(pts - ptsBase) / 1000.0;
         if (!ptsAnchored || e < nowE - 3.0) {
@@ -680,8 +700,29 @@ static void *pushThreadMain(void *arg) {
         return e;
     };
 
+    // Video has its own anchor so an audio/video ring-PTS epoch difference never
+    // appears as A/V skew; each track then advances by its own real-time PTS.
+    bool vAnchored = false;
+    uint32_t vPtsBase = 0;
+    double vBaseElapsed = 0.0;
+    auto videoElapsed = [&](uint32_t pts) -> double {
+        double nowE = nowSeconds() - connectionStart;
+        double e = vBaseElapsed + (double)(int32_t)(pts - vPtsBase) / 1000.0;
+        if (!vAnchored || e < nowE - 3.0) {
+            vAnchored = true;
+            vPtsBase = pts;
+            vBaseElapsed = nowE;
+            return nowE;
+        }
+        if (e > nowE) {
+            vBaseElapsed -= e - nowE;
+            return nowE;
+        }
+        return e;
+    };
+
     // Opus PTS clock: the transcoder's own 20 ms sample grid, mapped through the
-    // shared capture anchor. It must NOT go through captureElapsed()'s wall-clock
+    // shared capture anchor. It must NOT go through audioElapsed()'s wall-clock
     // clamp: when the Opus PTS leads nowE that returned one identical nowE for
     // every packet, collapsing a whole 64 ms AAC window onto a single stamp,
     // which garbled Protect's low-latency live audio.
@@ -817,7 +858,7 @@ static void *pushThreadMain(void *arg) {
                 c.haveCachedAsc = true;
                 pthread_mutex_unlock(&c.stateMutex);
                 std::vector<unsigned char> aacSeq = buildAacSequenceHeaderTag(asc);
-                double seqElapsed = captureElapsed(af.time);
+                double seqElapsed = audioElapsed(af.time);
                 uint32_t seqMs = monotonicMs(lastAudioMs, (uint32_t)(seqElapsed * 1000.0));
                 seqElapsed = seqMs / 1000.0;
                 out.clear();
@@ -830,7 +871,7 @@ static void *pushThreadMain(void *arg) {
             }
 
             // Same capture-time basis as video (shared anchor keeps A/V aligned).
-            double aTagElapsed = captureElapsed(af.time);
+            double aTagElapsed = audioElapsed(af.time);
             uint32_t aTagMs = monotonicMs(lastAudioMs, (uint32_t)(aTagElapsed * 1000.0));
             aTagElapsed = aTagMs / 1000.0;   // whole-ms trailer: AAC and Opus never cross
 
@@ -1023,7 +1064,7 @@ static void *pushThreadMain(void *arg) {
 
             // Capture time, forced strictly increasing: equal timestamps get a
             // frame dropped downstream, which smears until the next IDR.
-            double tagElapsed = captureElapsed(f.time);
+            double tagElapsed = videoElapsed(f.time);
             uint32_t tagMs = (uint32_t)(tagElapsed * 1000.0);
             if (stHaveLast && (int32_t)(tagMs - stLastMs) <= 0) {
                 tagMs = stLastMs + 1;
@@ -1171,8 +1212,12 @@ static void doConnect(int channel, const std::string &host, int port, const std:
 
     /* New connection: drop the previous session's queued frames and resume on
      * the next keyframe. Without this the controller sees stale P frames before
-     * the forced IDR, which makes the start look slow, especially on HIGH. */
+     * the forced IDR, which makes the start look slow, especially on HIGH.
+     * The audio/Opus queues are cleared too: unlike video they are stamped on a
+     * fresh 20 ms grid, so stale packets would jump the audio clock seconds
+     * ahead of video for the life of the connection. */
     flvPushDiscontinuity(channel);
+    clearAudioQueues(channel);
 
     PushThreadArg *pa = new PushThreadArg{channel, myGeneration};
     pthread_t t;
@@ -1199,6 +1244,9 @@ static void doDisconnect(int channel) {
     }
     pthread_mutex_unlock(&c.stateMutex);
     pthread_mutex_unlock(&g_connectMutex);
+    // Don't hold a disconnected channel's audio for hours; the next CONNECT
+    // clears it again in case this ran while the peer was already gone.
+    clearAudioQueues(channel);
 }
 
 static bool parseChannel(const char *s, int *channel) {

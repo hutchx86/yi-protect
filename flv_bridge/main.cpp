@@ -58,6 +58,52 @@ double g_pcmInPts = 0.0;
 bool g_pcmInPtsValid = false;
 double g_pcm48Pts = 0.0;               // PTS of g_pcm48[0]
 
+// The codec's ADC clock is not exactly its declared 16 kHz: the ring delivers
+// ~0.3% more samples than the ADTS rate says. Resampling at g_aacRate then
+// emits >50 Opus frames/s, and because every packet advances the 20 ms trailer
+// grid, the audio clock runs ahead of wall time until ms rejects it for a
+// >1000 ms A/V skew a few minutes into a connection. A slow control loop trims
+// the resampler so packet production is exactly 50/s of wall time; the pitch
+// error is 0.3% and inaudible.
+double g_rateScale = 1.0;              // input-rate correction, 1.0 = declared
+double g_prodStartMs = 0.0;            // wall ms when the current window opened
+unsigned long g_prodPackets = 0;
+
+static double monoMs() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
+
+static double inputRate() {
+    return (double)g_aacRate * g_rateScale;
+}
+
+// Every 60 s compare the trailer time we emitted (20 ms per packet) with wall
+// time and nudge the resampler so the two stay equal. Packets are emitted in
+// bursts of 3-4 per 64 ms AAC frame, so a short window is dominated by burst
+// noise; a 60 s window resolves the ~0.2% clock error cleanly. One bounded step
+// per window settles it; the clamps keep a stall from lurching the pitch.
+static void noteOpusPacket() {
+    double now = monoMs();
+    if (g_prodStartMs <= 0.0) { g_prodStartMs = now; g_prodPackets = 0; }
+    g_prodPackets++;
+    double elapsed = now - g_prodStartMs;
+    if (elapsed < 60000.0) return;
+    double emittedMsPerSec = (double)g_prodPackets * 20.0 / elapsed * 1000.0;
+    double err = emittedMsPerSec / 1000.0;      // >1: emitted too fast
+    if (err > 1.002) err = 1.002;
+    if (err < 0.998) err = 0.998;
+    g_rateScale *= err;
+    if (g_rateScale < 0.98) g_rateScale = 0.98;
+    if (g_rateScale > 1.02) g_rateScale = 1.02;
+    std::fprintf(stderr,
+                 "yi_protect_flv_bridge: opus clock %.1f ms/s; resample scale %.4f\n",
+                 emittedMsPerSec, g_rateScale);
+    g_prodStartMs = now;
+    g_prodPackets = 0;
+}
+
 void emitOpusPacket(const unsigned char *data, size_t len, double ptsMs) {
     output_frame of;
     of.frame.assign(data, data + len);
@@ -70,18 +116,19 @@ void emitOpusPacket(const unsigned char *data, size_t len, double ptsMs) {
 // Linear-upsample g_pcmIn to 48 kHz and emit 20 ms Opus frames; the mic band is
 // <= 8 kHz, so interpolation images land above it.
 void flushOpusFrames() {
-    const double step = (double)g_aacRate / (double)kOpusRate;
+    const double inRate = inputRate();
+    const double step = inRate / (double)kOpusRate;
     unsigned char opusBuf[1500];
     while ((int)g_rsPos + 1 < g_pcmInLen) {
         int idx = (int)g_rsPos;
         double f = g_rsPos - idx;
         double v = g_pcmIn[idx] * (1.0 - f) + g_pcmIn[idx + 1] * f;
         if (g_pcm48Len == 0)
-            g_pcm48Pts = g_pcmInPts + g_rsPos * 1000.0 / g_aacRate;
+            g_pcm48Pts = g_pcmInPts + g_rsPos * 1000.0 / inRate;
         g_pcm48[g_pcm48Len++] = (short)(v >= 0.0 ? v + 0.5 : v - 0.5);
         if (g_pcm48Len >= g_opusFrameSamples) {
             int n = opus_encode(g_opusEnc, g_pcm48, g_opusFrameSamples, opusBuf, sizeof(opusBuf));
-            if (n > 0) emitOpusPacket(opusBuf, (size_t)n, g_pcm48Pts);
+            if (n > 0) { emitOpusPacket(opusBuf, (size_t)n, g_pcm48Pts); noteOpusPacket(); }
             g_pcm48Len = 0;
         }
         g_rsPos += step;
@@ -96,7 +143,7 @@ void flushOpusFrames() {
                 (size_t)(g_pcmInLen - consumed) * sizeof(short));
         g_pcmInLen -= consumed;
         g_rsPos -= consumed;
-        g_pcmInPts += consumed * 1000.0 / g_aacRate;
+        g_pcmInPts += consumed * 1000.0 / inRate;
     }
 }
 
@@ -151,10 +198,11 @@ void transcodeAacToOpus(std::vector<unsigned char> &adts, uint32_t ptsMs) {
     }
     // This frame's first sample lands at g_pcmInLen. Keep the sample-count
     // clock unless the frame's PTS disagrees by >100 ms (a dropout).
-    double expect = g_pcmInPts + g_pcmInLen * 1000.0 / g_aacRate;
+    const double inRate = inputRate();
+    double expect = g_pcmInPts + g_pcmInLen * 1000.0 / inRate;
     int32_t off = (int32_t)(ptsMs - (uint32_t)(int64_t)expect);   // wrap-safe
     if (!g_pcmInPtsValid || off > 100 || off < -100) {
-        g_pcmInPts = (double)ptsMs - g_pcmInLen * 1000.0 / g_aacRate;
+        g_pcmInPts = (double)ptsMs - g_pcmInLen * 1000.0 / inRate;
         g_pcmInPtsValid = true;
     }
     // info.samples counts all channels; a stereo block is interleaved, so take
