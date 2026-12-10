@@ -33,7 +33,9 @@ export STAGING_DIR="${STAGING_DIR:-$TCBIN/..}"
 MBEDTLS_VER=2.28.8
 MBEDTLS_SHA256=4fef7de0d8d542510d726d643350acb3cdb9dc76ad45611b59c9aa08372b4213
 MBEDTLS_URL="https://github.com/Mbed-TLS/mbedtls/archive/refs/tags/v${MBEDTLS_VER}.tar.gz"
-B="$HERE/build"
+BUILD_DIR="${BUILD_DIR:-$HERE/../build}"
+B="$BUILD_DIR/downloader"
+OUT="${DOWNLOADER_OUT:-$B/downloader}"
 TGZ="$B/mbedtls-${MBEDTLS_VER}.tar.gz"
 MB="$B/mbedtls-${MBEDTLS_VER}"
 
@@ -57,7 +59,7 @@ fi
 #    which only libgcc_eh.a provides and gcc does not add to a plain C link.
 "$CC" -Os -static -ffunction-sections -fdata-sections \
     -I "$MB/include" \
-    -o "$HERE/downloader" "$HERE/downloader.c" \
+    -o "$OUT" "$HERE/downloader.c" \
     -Wl,--gc-sections -Wl,-s \
     -L "$MB/library" -lmbedtls -lmbedx509 -lmbedcrypto -lc -lgcc_eh
-echo "built: $HERE/downloader"
+echo "built: $OUT"

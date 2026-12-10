@@ -6,6 +6,8 @@
 CXX ?= g++
 CXXFLAGS ?= -O2 -Wall -std=gnu++14
 LDLIBS ?= -lpthread
+OBJDIR ?= .
+OUT ?= $(OBJDIR)/yi_protect_flv_bridge
 
 # FAAD2 (build dir: include/ + libfaad.a) and OPUS (source dir) for the AAC->Opus
 # transcode, set by build_sd.sh; the host `test` target needs neither.
@@ -20,16 +22,17 @@ override CXXFLAGS += $(EXTRA_INC)
 override LDLIBS += $(EXTRA_LIB) -lm
 
 SRCS = main.cpp FlvPush.cpp hevc_flv.cpp FshareReader.cpp models.cpp
-OBJS = $(SRCS:.cpp=.o)
+OBJS = $(addprefix $(OBJDIR)/,$(SRCS:.cpp=.o))
 
 .PHONY: all clean test
 
-all: yi_protect_flv_bridge
+all: $(OUT)
 
-yi_protect_flv_bridge: $(OBJS)
+$(OUT): $(OBJS)
 	$(CXX) $(CXXFLAGS) -o $@ $(OBJS) $(LDLIBS)
 
-%.o: %.cpp bridge.h FlvPush.h FshareReader.h keyframe.h tsutil.h flvbytes.h hevc_flv.h
+$(OBJDIR)/%.o: %.cpp bridge.h FlvPush.h FshareReader.h keyframe.h tsutil.h flvbytes.h hevc_flv.h
+	@mkdir -p $(OBJDIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 # Host-only parser test (synthetic shm ring); always builds/runs native.
@@ -46,4 +49,4 @@ test: test_fshare_reader.cpp test_keyframe.cpp test_hevc_flv.cpp hevc_flv.cpp he
 	rm -f test_hevc_flv
 
 clean:
-	rm -f $(OBJS) yi_protect_flv_bridge test_fshare_reader
+	rm -f $(OBJS) $(OUT) test_fshare_reader test_keyframe test_hevc_flv
